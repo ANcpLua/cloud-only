@@ -98,6 +98,9 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
     /// within minutes of a cancel and nothing lands until the first file is
     /// through; a reading costs one short-circuited `fileproviderctl dump`.
     private let queuePollInterval: TimeInterval
+    /// How often the watchdog compares the index with the disk. Events are the
+    /// fast path; the census is what holds when one is missing.
+    private let censusInterval: TimeInterval
     private let clonedFilesGate: ClonedFilesCooldownGate
     private let clonedFilesMinBytes: Int64
     private let watchdogCacheCheckInterval: TimeInterval
@@ -133,6 +136,7 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
     private var pollArmed = false
     /// Throttles watchdog `ClonedFiles` checks so repeated landings never poll `brctl status`.
     private var lastWatchdogCacheCheck: Date?
+    private var lastCensus: Date?
 
     init(
         rootURL: URL = CloudDriveEngine.iCloudDriveRootURL,
@@ -141,6 +145,7 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
         watchdogDelay: TimeInterval = 30,
         watchdogMaxWait: TimeInterval = 60,
         queuePollInterval: TimeInterval = 60,
+        censusInterval: TimeInterval = 600,
         clonedFilesGate: ClonedFilesCooldownGate = ClonedFilesCooldownGate(),
         clonedFilesMinBytes: Int64 = ClonedFilesCleanup.defaultMinimumBytes,
         watchdogCacheCheckInterval: TimeInterval = 600,
@@ -157,6 +162,7 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
         self.watchdogDelay = watchdogDelay
         self.watchdogMaxWait = watchdogMaxWait
         self.queuePollInterval = queuePollInterval
+        self.censusInterval = censusInterval
         self.clonedFilesGate = clonedFilesGate
         self.clonedFilesMinBytes = clonedFilesMinBytes
         self.watchdogCacheCheckInterval = watchdogCacheCheckInterval
@@ -457,6 +463,9 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
             pollArmed = false
             guard isRunning, watchdogEnabled else { return }
             requestQueueRefresh()
+            if lastCensus.map({ now().timeIntervalSince($0) >= censusInterval }) ?? true {
+                continuation?.yield(.sweepFinished(performSweep(trigger: .automatic)))
+            }
             if hasRetryableUploadHolds || shouldReclaimClonedFilesOnPoll() {
                 scheduleWatchdog()
             }
@@ -527,6 +536,7 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
                 shouldContinue: { [weak self] in self?.isRunning ?? false },
                 progress: { [weak self] seen in self?.continuation?.yield(.scanning(filesSeen: seen)) })
             snapshot.scannedAt = Date()
+            lastCensus = now()
             snapshot.lastEventID = UInt64(FSEventsGetCurrentEventId())
             uploadStateResolved = false
             yieldStats()

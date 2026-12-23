@@ -596,6 +596,35 @@ struct EngineTests {
         #expect(recorder.evicted.contains(root.appendingPathComponent("loose.bin").path))
     }
 
+    @Test("With the watchdog on, a copy no event reported is found by the regular census")
+    func watchdogFindsUnreportedCopies() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let recorder = Recorder()
+        // The saved index claims the Drive is empty and up to date.
+        let snapshot = IndexSnapshot(volumeUUID: DriveScanner.volumeUUID(for: root.path),
+                                     lastEventID: UInt64(FSEventsGetCurrentEventId()))
+        let engine = CloudDriveEngine(
+            rootURL: root, cloud: recorder.cloud,
+            store: IndexStore(load: { snapshot }, save: { _ in }),
+            watchdogDelay: 0.2, queuePollInterval: 3)
+        engine.setWatchdog(true)
+        let timeout = Task { try await Task.sleep(for: .seconds(8)); engine.stop() }
+
+        for await event in engine.start() {
+            if case .sweepFinished(let outcome) = event, outcome.trigger == .watchdog { engine.stop() }
+        }
+        timeout.cancel()
+        #expect(recorder.evicted.contains(root.appendingPathComponent("loose.bin").path))
+    }
+
+    @Test("The app asks the kernel to fail rather than wait for iCloud")
+    func neverMaterializes() {
+        CloudOnlyMain.failInsteadOfWaitingForICloud()
+        #expect(getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS)
+                == IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+    }
+
     /// A rename is one event for the folder and none for the files in it. iCloud
     /// puts whole packages in place that way, and so does Finder with a dragged folder.
     @Test("With the watchdog on, the files of a folder moved into the Drive are removed too")

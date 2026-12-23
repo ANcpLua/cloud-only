@@ -9,6 +9,7 @@ import SwiftUI
 enum CloudOnlyMain {
     @MainActor
     static func main() {
+        failInsteadOfWaitingForICloud()
         let args = Array(CommandLine.arguments.dropFirst())
         if args.contains("--dedupe") {
             HeadlessDedupe.run(arguments: args)
@@ -19,6 +20,13 @@ enum CloudOnlyMain {
         } else {
             CloudOnlyApp.main()
         }
+    }
+
+    /// Opening a cloud-only file or folder returns EDEADLK at once instead of
+    /// blocking until iCloud has delivered it, wherever in the app it happens.
+    nonisolated static func failInsteadOfWaitingForICloud() {
+        setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS,
+                       IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
     }
 }
 
