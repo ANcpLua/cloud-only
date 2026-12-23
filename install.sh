@@ -20,8 +20,8 @@ APPS="${HOME}/Applications"
 APP="${APPS}/Cloud Only.app"
 BINARY="${APP}/Contents/MacOS/Cloud Only"
 BUNDLE_ID="com.ancplua.CloudOnly"
-VERSION="2.5.5"
-BUILD="20"
+VERSION="2.5.6"
+BUILD="21"
 AGENT_LABEL="com.ancplua.CloudOnly.sweep"
 AGENT_PLIST="${HOME}/Library/LaunchAgents/${AGENT_LABEL}.plist"
 DOMAIN="gui/$(id -u)"
@@ -390,20 +390,14 @@ mv -f "$PLIST_TEMP" "$AGENT_PLIST"
 PLIST_TEMP=""
 
 # No StartInterval and no --sweep: nothing runs on a timer.
-BTM_DISALLOWED=0
-if /usr/bin/sfltool dumpbtm 2>/dev/null | grep -B 3 -A 3 -F "${AGENT_LABEL}" | grep -q 'disallowed'; then
-	BTM_DISALLOWED=1
-fi
-
-if (( BTM_DISALLOWED )); then
-	launchctl bootstrap "$DOMAIN" "$AGENT_PLIST" 2>/dev/null || true
-	if ! wait_for_agent 2>/dev/null; then
-		open -a "$APP"
-		sleep 1
-	fi
-else
-	launchctl bootstrap "$DOMAIN" "$AGENT_PLIST"
-	wait_for_agent
+# `sfltool dumpbtm` would tell whether Login Items blocks the agent, but it can stop
+# the install at an administrator password prompt. An agent that does not start tells it too.
+AGENT_BLOCKED=0
+launchctl bootstrap "$DOMAIN" "$AGENT_PLIST" || true
+if ! wait_for_agent; then
+	AGENT_BLOCKED=1
+	open -a "$APP"
+	sleep 1
 fi
 
 RUNNING_PID="$(agent_field pid || true)"
@@ -445,8 +439,8 @@ PY
 echo "Installed: ${APP} (v${VERSION} build ${BUILD}, digest ${DIGEST[1,12]}, binary ${MTIME})"
 echo "Running:   PID ${RUNNING_PID:-none}: ${RUNNING_CMD:-not running} (LaunchAgent ${AGENT_LABEL})"
 echo "Verified:  ${BUNDLE_COUNT} Cloud Only bundle(s) in Applications; ${LS_COUNT} LaunchServices entry(ies) for ${BUNDLE_ID}"
-if (( BTM_DISALLOWED )); then
-	echo "Warning:   macOS Login Items has '${AGENT_LABEL}' marked disallowed; enable 'Cloud Only' under System Settings > General > Login Items & Extensions > Allow in the Background so it starts automatically at login." >&2
+if (( AGENT_BLOCKED )); then
+	echo "Warning:   ${AGENT_LABEL} did not start, so the app was opened directly. Check 'Cloud Only' under System Settings > General > Login Items & Extensions > Allow in the Background." >&2
 fi
 if (( NEW_IDENTITY )); then
 	echo "Access:    new signing certificate; remove Cloud Only from Full Disk Access and add it once more. Later installs keep the grant."
