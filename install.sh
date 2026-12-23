@@ -20,13 +20,17 @@ APPS="${HOME}/Applications"
 APP="${APPS}/Cloud Only.app"
 BINARY="${APP}/Contents/MacOS/Cloud Only"
 BUNDLE_ID="com.ancplua.CloudOnly"
-VERSION="2.5.3"
-BUILD="18"
+VERSION="2.5.4"
+BUILD="19"
 AGENT_LABEL="com.ancplua.CloudOnly.sweep"
 AGENT_PLIST="${HOME}/Library/LaunchAgents/${AGENT_LABEL}.plist"
 DOMAIN="gui/$(id -u)"
 SERVICE="${DOMAIN}/${AGENT_LABEL}"
 LOG="${HOME}/Library/Logs/CloudOnly-sweep.log"
+SIGNING_DIR="${HOME}/Library/Application Support/CloudOnly/signing"
+SIGNING_KEYCHAIN="${SIGNING_DIR}/signing.keychain-db"
+SIGNING_PASSWORD="${SIGNING_DIR}/keychain-password"
+SIGNING_NAME="Cloud Only Local Signing"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 source_digest() {
@@ -65,6 +69,48 @@ if os.path.lexists(destination):
 else:
     os.rename(source, destination)
 PY
+}
+
+# macOS ties Full Disk Access to the app's code requirement. An ad hoc signature has
+# only its hash, so every build lost the grant; a certificate that stays the same keeps it.
+# The self-signed key lives in a keychain of its own, outside the search list.
+create_signing_identity() (
+	umask 077
+	mkdir -p "$SIGNING_DIR"
+	new="$(mktemp -d "${SIGNING_DIR}/.new.XXXXXXXX")"
+	trap 'rm -rf "$new"' EXIT
+	password="$(/usr/bin/openssl rand -hex 32)"
+	cat > "${new}/request.cnf" <<CNF
+[req]
+distinguished_name = name
+x509_extensions = usage
+prompt = no
+[name]
+CN = ${SIGNING_NAME}
+[usage]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+CNF
+	/usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 7300 \
+		-config "${new}/request.cnf" -keyout "${new}/key.pem" -out "${new}/cert.pem" 2>/dev/null
+	security create-keychain -p "$password" "${new}/signing.keychain-db"
+	security set-keychain-settings "${new}/signing.keychain-db"
+	security import "${new}/key.pem" -k "${new}/signing.keychain-db" -T /usr/bin/codesign >/dev/null
+	security import "${new}/cert.pem" -k "${new}/signing.keychain-db" >/dev/null
+	security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+		-k "$password" "${new}/signing.keychain-db" >/dev/null
+	print -r -- "$password" > "$SIGNING_PASSWORD"
+	mv -f "${new}/signing.keychain-db" "$SIGNING_KEYCHAIN"
+)
+
+sign_app() {
+	local identity
+	security unlock-keychain -p "$(<"$SIGNING_PASSWORD")" "$SIGNING_KEYCHAIN"
+	identity="$(security find-certificate -c "$SIGNING_NAME" -Z "$SIGNING_KEYCHAIN" | awk '/^SHA-1 hash:/ { print $3 }')"
+	codesign --force --keychain "$SIGNING_KEYCHAIN" --sign "$identity" "$1"
+	security lock-keychain "$SIGNING_KEYCHAIN"
+	codesign --verify --deep --strict "$1"
 }
 
 agent_loaded() {
@@ -247,8 +293,12 @@ cat > "${STAGED_APP}/Contents/Info.plist" <<PLIST
 PLIST
 
 xattr -cr "$STAGED_APP"
-codesign --force --sign - "$STAGED_APP"
-codesign --verify --deep --strict "$STAGED_APP"
+NEW_IDENTITY=0
+if [[ ! -s "$SIGNING_KEYCHAIN" || ! -s "$SIGNING_PASSWORD" ]]; then
+	create_signing_identity
+	NEW_IDENTITY=1
+fi
+sign_app "$STAGED_APP"
 
 # Unload launchd first so it cannot respawn the old binary while we stop processes and swap bundles.
 unload_agent
@@ -397,6 +447,9 @@ echo "Running:   PID ${RUNNING_PID:-none}: ${RUNNING_CMD:-not running} (LaunchAg
 echo "Verified:  ${BUNDLE_COUNT} Cloud Only bundle(s) in Applications; ${LS_COUNT} LaunchServices entry(ies) for ${BUNDLE_ID}"
 if (( BTM_DISALLOWED )); then
 	echo "Warning:   macOS Login Items has '${AGENT_LABEL}' marked disallowed; enable 'Cloud Only' under System Settings > General > Login Items & Extensions > Allow in the Background so it starts automatically at login." >&2
+fi
+if (( NEW_IDENTITY )); then
+	echo "Access:    new signing certificate; remove Cloud Only from Full Disk Access and add it once more. Later installs keep the grant."
 fi
 echo "Watchdog:  menu switch 'Undo iCloud's own downloads' (defaults key autoClearEnabled)"
 echo "Manual:    '${BINARY}' --sweep | --clean-cache | --dedupe [--dry-run] [--reference <dir>] <folder>"
