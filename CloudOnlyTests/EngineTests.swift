@@ -596,6 +596,33 @@ struct EngineTests {
         #expect(recorder.evicted.contains(root.appendingPathComponent("loose.bin").path))
     }
 
+    /// A rename is one event for the folder and none for the files in it. iCloud
+    /// puts whole packages in place that way, and so does Finder with a dragged folder.
+    @Test("With the watchdog on, the files of a folder moved into the Drive are removed too")
+    func watchdogSeesMovedFolder() async throws {
+        let root = try makeRoot()
+        let outside = try makeRoot()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: outside)
+        }
+        let recorder = Recorder()
+        let engine = CloudDriveEngine(rootURL: root, cloud: recorder.cloud, store: .none, watchdogDelay: 0.3)
+        engine.setWatchdog(true)
+        let timeout = Task { try await Task.sleep(for: .seconds(8)); engine.stop() }
+
+        let moved = root.appendingPathComponent("Moved")
+        var hasMoved = false
+        for await event in engine.start() {
+            guard case .sweepFinished(let outcome) = event, outcome.trigger == .watchdog else { continue }
+            if hasMoved { engine.stop(); continue }
+            try FileManager.default.moveItem(at: outside.appendingPathComponent("Folder"), to: moved)
+            hasMoved = true
+        }
+        timeout.cancel()
+        #expect(recorder.evicted.contains(moved.appendingPathComponent("payload.bin").path))
+    }
+
     /// The delay has to outlast the FSEvents latency of 2 s, or every batch of
     /// landings would get its own pass and the debounce would never show.
     @Test("Files that keep landing cannot put the pass off beyond its maximum wait, and the next pass is debounced again")

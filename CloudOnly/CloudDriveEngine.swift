@@ -343,6 +343,10 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
                 | UInt32(kFSEventStreamEventFlagKernelDropped)
                 | UInt32(kFSEventStreamEventFlagEventIdsWrapped))
         let subtreeRescan = FSEventStreamEventFlags(UInt32(kFSEventStreamEventFlagMustScanSubDirs))
+        // A folder moved in or out, or a package iCloud puts in place, is one
+        // event for the folder and none for the files in it.
+        let movedFolder = FSEventStreamEventFlags(
+            UInt32(kFSEventStreamEventFlagItemRenamed) | UInt32(kFSEventStreamEventFlagItemIsDir))
 
         var changed = false
         var landed = false
@@ -354,7 +358,7 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
                 continuation?.yield(.sweepFinished(performSweep(trigger: .automatic)))
                 return
             }
-            if eventFlags & subtreeRescan != 0 {
+            if eventFlags & subtreeRescan != 0 || eventFlags & movedFolder == movedFolder {
                 if !isWithinRoot(path) || path == rootURL.path {
                     continuation?.yield(.sweepFinished(performSweep(trigger: .automatic)))
                     return
