@@ -21,11 +21,14 @@ Command Line Tools only).
   reading schedules one `.watchdog` pass after a debounce of 30 s, capped at 60 s after the
   first trigger; so do copies that the saved index or a census lists. A poll every minute
   re-reads the queue, retries held `.uploading`/`.notUploaded` items once they finish, and
-  reclaims orphaned `ClonedFiles` when idle. Triggers: `.automatic` census only, `.manual` and
+  reclaims orphaned `ClonedFiles` when idle. Events are the fast path; with the watchdog on, a
+  census every 10 minutes finds what no event reported (v2.5.7). A cold launch starts with one, a
+  launch from the saved index runs its first a minute later. A renamed folder is one
+  event for the folder and none for its files, so the engine rescans it (v2.5.5). Triggers: `.automatic` census only, `.manual` and
   `.headless` removal then queue, `.cancelQueue` queue only, `.watchdog` removal then queue
   with no button. The watchdog switch is the `autoClearEnabled` default.
 - `VideoDedupe.swift` implements perceptual bottom-layer video deduplication: decodes 12
-  fractional frames via native `AVFoundation` (with `/opt/homebrew/bin/{ffmpeg,ffprobe}`
+  fractional frames via native `AVFoundation` (with `ffmpeg`/`ffprobe`
   fallback for non-Apple containers), computes dual 64-bit hashes (full-frame horizontal dHash
   plus 60% center-crop vertical dHash with black-frame variance masking) and 3-frame Laplacian
   sharpness, ranks quality strictly (resolution > frame rate > visual sharpness > smaller file
@@ -51,7 +54,11 @@ fileproviderd has fetched the listing from iCloud, and the folder holds nothing 
 2026-12-23 on 27.3: with 3,699 such folders in the Drive the scan held the engine queue for over
 20 minutes, so the watchdog removed nothing and 7.8 GB stayed; v2.5.2 skips them and had it down
 to 0.13 GB 90 s after launch. Since v2.5.3 the check covers the folder a scan starts at and the
-video collector too.
+video collector too. Since v2.5.7 the process also sets
+`IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES` to `IOPOL_MATERIALIZE_DATALESS_FILES_OFF`, so
+opening or listing something cloud-only fails with `EDEADLK` instead of blocking; `stat` and
+`lstat` still work. Tools the app starts itself (`brctl`, `ffmpeg`) inherit that; `bird`,
+`fileproviderd` and Finder do not.
 
 ## Facts already paid for
 
