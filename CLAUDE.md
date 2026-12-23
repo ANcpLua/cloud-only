@@ -18,9 +18,10 @@ Command Line Tools only).
   root and every top-level non-package folder -> read again -> verdict from the two readings).
 - `CloudDriveEngine` = FSEvents + persisted index (injected `IndexStore`) + queue + the
   watchdog: a landing (a path that occupied nothing and now does) or a non-empty queue
-  reading schedules one `.watchdog` pass after a debounce; a poll every minute re-reads the
-  queue, retries held `.uploading`/`.notUploaded` items once they finish, and reclaims
-  orphaned `ClonedFiles` when idle. Triggers: `.automatic` census only, `.manual` and
+  reading schedules one `.watchdog` pass after a debounce of 30 s, capped at 60 s after the
+  first trigger; so do copies that the saved index or a census lists. A poll every minute
+  re-reads the queue, retries held `.uploading`/`.notUploaded` items once they finish, and
+  reclaims orphaned `ClonedFiles` when idle. Triggers: `.automatic` census only, `.manual` and
   `.headless` removal then queue, `.cancelQueue` queue only, `.watchdog` removal then queue
   with no button. The watchdog switch is the `autoClearEnabled` default.
 - `VideoDedupe.swift` implements perceptual bottom-layer video deduplication: decodes 12
@@ -45,6 +46,13 @@ dataless placeholder (38 to 62 ms for 30k entries). Sparse files are the only ze
 non-empty shape and occupy no disk either, so the predicate never points at real bytes.
 Touch FileProvider only inside the eviction path, only for indexed files.
 
+Never `readdir` a cloud-only folder (`SF_DATALESS` in `st_flags`): it blocks until
+fileproviderd has fetched the listing from iCloud, and the folder holds nothing local. Measured
+2026-12-23 on 27.3: with 3,699 such folders in the Drive the scan held the engine queue for over
+20 minutes, so the watchdog removed nothing and 7.8 GB stayed; v2.5.2 skips them and had it down
+to 0.13 GB 90 s after launch. Since v2.5.3 the check covers the folder a scan starts at and the
+video collector too.
+
 ## Facts already paid for
 
 - `du` reports logical size for dataless files (603 GB for a Drive occupying 0.6 MB). Always
@@ -65,7 +73,8 @@ Touch FileProvider only inside the eviction path, only for indexed files.
 - Package members (`project.pbxproj` inside `.xcodeproj`): the API throws NSCocoaErrorDomain 4,
   `brctl evict <member>` crashes (exit 134), `brctl evict <package>` frees nothing. The engine
   groups members by enclosing package, evicts the package once via the API, never brctl, and
-  reports `.packageMember`. Never use directory-level `brctl evict`.
+  reports `.packageMember`. Never use directory-level `brctl evict` on a
+  package.
 - Moving cloud-only files out of iCloud Drive forces a full download first, then a
   deletion-sync per file.
 - bird fills free space on its own with Optimize Mac Storage on ("speculative content
@@ -73,6 +82,12 @@ Touch FileProvider only inside the eviction path, only for indexed files.
   it, there is no switch. On Tahoe 26.4+ Finder merely showing a folder queues its cloud-only
   contents. Measured 2026-09-05 on 26.6.2: a 30 GB queue re-formed within 20 minutes of being
   cleared, and the Mac was on battery, where bird transfers in bursts with minutes of idle.
+- Switching iCloud Drive off and on makes fileproviderd build a new database (`Creation reason:
+  domainCreation` in the dump) and fill the Mac again. Measured 2026-12-23 on 27.3: within 6
+  minutes of switching it on, 86 files (11.3 GB) landed, all 86 marked `speculativeFullfiled`,
+  and 100 more (20 GB) waited as `speculative set`. The `download progress:` line does not show
+  that set, so the app reads the queue as empty, and `brctl evict` on one waiting file left it
+  in the set. The app can only remove what has landed.
 - Finder's "Downloading N items (X of Y)" is `fileproviderctl dump` line ~105,
   `download progress: ... Completed: X of Y`; with nothing queued the line has no Completed
   fragment. X counts only the staging bytes of the file in flight, so it hovers near 100 MB
@@ -87,6 +102,12 @@ Touch FileProvider only inside the eviction path, only for indexed files.
   so temp-directory tests see their events. Unresolved, the watchdog tests hang forever.
 - `ByteCountFormatter` follows the locale (this Mac prints "8,5 GB"). Tests build expected
   strings through `ByteText.string`, never literals with a decimal point.
+- Full Disk Access is bound to the app's code requirement. With the ad hoc signature that was
+  the build's hash, so each install lost it, and switching the old entry off and on in System
+  Settings did not renew it (`tccd` kept logging "Failed to match existing code requirement",
+  2026-12-23). `install.sh` signs with a self-signed certificate it creates once in
+  `~/Library/Application Support/CloudOnly/signing`; deleting that folder costs the
+  grant at the next install.
 - The iCloud account plist `AccountID` keeps the Apple ID address from sign-in time; an Apple
   ID rename does not rewrite it. Expected, not a fault.
 
