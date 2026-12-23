@@ -277,12 +277,16 @@ enum VideoDedupe {
     }
 
     /// Scans a directory recursively for materialized local video files (st_blocks > 0).
-    /// Never follows symlinks and never triggers iCloud downloads.
-    static func collectLocalVideos(in directory: String, recursive: Bool = true) -> [String] {
+    /// Never follows symlinks, never enters a cloud-only folder and never triggers
+    /// iCloud downloads.
+    static func collectLocalVideos(
+        in directory: String, recursive: Bool = true,
+        isCloudOnly: (String) -> Bool = DriveScanner.isCloudOnly
+    ) -> [String] {
         var found: [String] = []
         var stack: [String] = [DriveScanner.realPath(directory)]
         while let dir = stack.popLast() {
-            guard let handle = opendir(dir) else { continue }
+            guard !isCloudOnly(dir), let handle = opendir(dir) else { continue }
             defer { closedir(handle) }
             while let entry = readdir(handle) {
                 let name = withUnsafeBytes(of: entry.pointee.d_name) { raw -> String in

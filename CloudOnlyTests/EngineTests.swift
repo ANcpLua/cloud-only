@@ -536,7 +536,7 @@ struct EngineTests {
         #expect(outcome.summary.contains("Moved 1 duplicate"))
     }
 
-    @Test("DriveScanner skips node_modules trees so cloud-only JS dependency folders never stall scans")
+    @Test("DriveScanner skips node_modules trees, whose thousands of tiny files are not worth an eviction each")
     func scannerSkipsNodeModules() throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -555,8 +555,23 @@ struct EngineTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let folder = root.appendingPathComponent("Folder").path
 
-        let entries = DriveScanner.scan(root: root.path, isCloudOnly: { path, _ in path == folder })
-        #expect(Set(entries.keys) == [root.appendingPathComponent("loose.bin").path])
+        let isCloudOnly = { (path: String) in path == folder }
+        #expect(Set(DriveScanner.scan(root: root.path, isCloudOnly: isCloudOnly).keys)
+                == [root.appendingPathComponent("loose.bin").path])
+        // A subtree rescan starts at the reported folder itself.
+        #expect(DriveScanner.scan(root: folder, isCloudOnly: isCloudOnly).isEmpty)
+
+        try Data(count: 4096).write(to: root.appendingPathComponent("Folder/clip.mp4"))
+        #expect(VideoDedupe.collectLocalVideos(in: root.path).count == 1)
+        #expect(VideoDedupe.collectLocalVideos(in: root.path, isCloudOnly: isCloudOnly).isEmpty)
+    }
+
+    @Test("A folder counts as cloud-only by its SF_DATALESS flag")
+    func datalessFlag() {
+        var info = stat()
+        #expect(!DriveScanner.isDataless(info))
+        info.st_flags = UInt32(SF_DATALESS)
+        #expect(DriveScanner.isDataless(info))
     }
 
     @Test("With the watchdog on, copies left by the last run are removed without a new landing")
@@ -581,22 +596,36 @@ struct EngineTests {
         #expect(recorder.evicted.contains(root.appendingPathComponent("loose.bin").path))
     }
 
-    @Test("Files that keep landing cannot put the watchdog pass off beyond its maximum wait")
+    /// The delay has to outlast the FSEvents latency of 2 s, or every batch of
+    /// landings would get its own pass and the debounce would never show.
+    @Test("Files that keep landing cannot put the pass off beyond its maximum wait, and the next pass is debounced again")
     func watchdogRunsDuringSteadyLandings() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let recorder = Recorder()
-        // The delay alone would never elapse within this test.
-        let engine = CloudDriveEngine(rootURL: root, cloud: recorder.cloud, store: .none,
-                                      watchdogDelay: 60, watchdogMaxWait: 0.5)
+        let engine = CloudDriveEngine(rootURL: root, cloud: Recorder().cloud, store: .none,
+                                      watchdogDelay: 3, watchdogMaxWait: 4)
         engine.setWatchdog(true)
-        let timeout = Task { try await Task.sleep(for: .seconds(5)); engine.stop() }
-
-        for await event in engine.start() {
-            if case .sweepFinished(let outcome) = event, outcome.trigger == .watchdog { engine.stop() }
+        let landings = Task {
+            for n in 0..<14 {
+                try Data(count: 1024).write(to: root.appendingPathComponent("landed-\(n).bin"))
+                try await Task.sleep(for: .seconds(1))
+            }
         }
+        let timeout = Task { try await Task.sleep(for: .seconds(14)); engine.stop() }
+
+        let clock = ContinuousClock()
+        let started = clock.now
+        var passes: [ContinuousClock.Instant] = []
+        for await event in engine.start() {
+            guard case .sweepFinished(let outcome) = event, outcome.trigger == .watchdog else { continue }
+            passes.append(clock.now)
+            if passes.count == 2 { engine.stop() }
+        }
+        landings.cancel()
         timeout.cancel()
-        #expect(recorder.evicted.contains(root.appendingPathComponent("loose.bin").path))
+        try #require(passes.count == 2)
+        #expect(passes[0] - started < .seconds(6))
+        #expect(passes[1] - passes[0] >= .seconds(2.8))
     }
 
     @Test("Queue and upload progress refreshes run independently without waiting for an in-flight sweep")

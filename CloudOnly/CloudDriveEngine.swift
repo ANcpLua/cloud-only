@@ -479,10 +479,9 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
         let due = watchdogDue ?? .now() + watchdogMaxWait
         watchdogDue = due
         queue.asyncAfter(deadline: min(.now() + watchdogDelay, due)) { [weak self] in
-            // Past `due` any scheduled block may run the pass; the first one
-            // clears `due`, which leaves the others only the generation check.
-            guard let self, let pending = watchdogDue,
-                  generation == watchdogGeneration || pending <= .now() else { return }
+            // No block is scheduled later than `due`, so the latest one always
+            // runs by then.
+            guard let self, generation == watchdogGeneration else { return }
             watchdogDue = nil
             guard isRunning, watchdogEnabled else { return }
             continuation?.yield(.sweepFinished(performSweep(trigger: .watchdog)))

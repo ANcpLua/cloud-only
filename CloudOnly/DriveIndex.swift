@@ -50,7 +50,7 @@ enum DriveScanner {
     /// until fileproviderd has fetched its listing from iCloud.
     static func scan(
         root: String,
-        isCloudOnly: (String, stat) -> Bool = { _, info in info.st_flags & UInt32(SF_DATALESS) != 0 },
+        isCloudOnly: (String) -> Bool = DriveScanner.isCloudOnly,
         shouldContinue: () -> Bool = { true },
         progress: (Int) -> Void = { _ in }
     ) -> [String: IndexEntry] {
@@ -60,7 +60,7 @@ enum DriveScanner {
 
         while let dir = stack.popLast() {
             guard shouldContinue() else { break }
-            guard let handle = opendir(dir) else { continue }
+            guard !isCloudOnly(dir), let handle = opendir(dir) else { continue }
             defer { closedir(handle) }
 
             while let entry = readdir(handle) {
@@ -82,7 +82,7 @@ enum DriveScanner {
 
                 switch info.st_mode & S_IFMT {
                 case S_IFDIR:
-                    if !isCloudOnly(path, info) { stack.append(path) }
+                    stack.append(path)
                 case S_IFREG:
                     seen += 1
                     if seen % 5_000 == 0 { progress(seen) }
@@ -100,6 +100,14 @@ enum DriveScanner {
         }
         return entries
     }
+
+    /// `lstat` does not fetch anything, so this is safe on any path.
+    static func isCloudOnly(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && isDataless(info)
+    }
+
+    static func isDataless(_ info: stat) -> Bool { info.st_flags & UInt32(SF_DATALESS) != 0 }
 
     /// Re-stats one path. nil means "no longer occupies local space".
     static func entry(at path: String) -> IndexEntry? {
