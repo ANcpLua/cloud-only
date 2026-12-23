@@ -90,6 +90,10 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
     /// How long after the last landing the watchdog acts. bird lands files
     /// one at a time with gaps; a pass per file would be a pass per minute.
     private let watchdogDelay: TimeInterval
+    /// The longest a pass may be put off by further landings. Right after
+    /// iCloud Drive is switched on files land seconds apart for minutes, and
+    /// an uncapped debounce would wait for the whole batch.
+    private let watchdogMaxWait: TimeInterval
     /// How often the watchdog reads the queue on its own. bird re-queues
     /// within minutes of a cancel and nothing lands until the first file is
     /// through; a reading costs one short-circuited `fileproviderctl dump`.
@@ -123,6 +127,8 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
     /// Bumped on every landing; a scheduled pass only fires if it is still
     /// the latest, so a burst of landings yields one pass.
     private var watchdogGeneration = 0
+    /// When the pending pass runs even if landings continue; nil with none pending.
+    private var watchdogDue: DispatchTime?
     /// One poll chain at a time, however often the switch is flipped.
     private var pollArmed = false
     /// Throttles watchdog `ClonedFiles` checks so repeated landings never poll `brctl status`.
@@ -133,6 +139,7 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
         cloud: Cloud = .live,
         store: IndexStore = .live,
         watchdogDelay: TimeInterval = 30,
+        watchdogMaxWait: TimeInterval = 60,
         queuePollInterval: TimeInterval = 60,
         clonedFilesGate: ClonedFilesCooldownGate = ClonedFilesCooldownGate(),
         clonedFilesMinBytes: Int64 = ClonedFilesCleanup.defaultMinimumBytes,
@@ -148,6 +155,7 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
         self.cloud = cloud
         self.store = store
         self.watchdogDelay = watchdogDelay
+        self.watchdogMaxWait = watchdogMaxWait
         self.queuePollInterval = queuePollInterval
         self.clonedFilesGate = clonedFilesGate
         self.clonedFilesMinBytes = clonedFilesMinBytes
@@ -266,6 +274,8 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
             snapshot = loaded
             yieldStats()
             startStream(since: FSEventStreamEventId(loaded.lastEventID))
+            // Copies the last run left behind produce no landing in this one.
+            if watchdogEnabled, !snapshot.entries.isEmpty { scheduleWatchdog() }
         } else {
             snapshot = IndexSnapshot(volumeUUID: volumeUUID)
             let outcome = performSweep(trigger: .automatic)
@@ -466,8 +476,15 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
     private func scheduleWatchdog() {
         watchdogGeneration += 1
         let generation = watchdogGeneration
-        queue.asyncAfter(deadline: .now() + watchdogDelay) { [weak self] in
-            guard let self, isRunning, watchdogEnabled, generation == watchdogGeneration else { return }
+        let due = watchdogDue ?? .now() + watchdogMaxWait
+        watchdogDue = due
+        queue.asyncAfter(deadline: min(.now() + watchdogDelay, due)) { [weak self] in
+            // Past `due` any scheduled block may run the pass; the first one
+            // clears `due`, which leaves the others only the generation check.
+            guard let self, let pending = watchdogDue,
+                  generation == watchdogGeneration || pending <= .now() else { return }
+            watchdogDue = nil
+            guard isRunning, watchdogEnabled else { return }
             continuation?.yield(.sweepFinished(performSweep(trigger: .watchdog)))
         }
     }
@@ -502,7 +519,6 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
         holds.removeAll(keepingCapacity: true)
 
         if trigger == .automatic {
-            let before = Set(snapshot.entries.keys)
             snapshot.entries = DriveScanner.scan(
                 root: rootURL.path,
                 shouldContinue: { [weak self] in self?.isRunning ?? false },
@@ -512,8 +528,8 @@ final class CloudDriveEngine: CloudDriveMonitoring, @unchecked Sendable {
             uploadStateResolved = false
             yieldStats()
             store.save(snapshot)
-            // A walk cannot say which files landed, only that some did.
-            if watchdogEnabled, !Set(snapshot.entries.keys).subtracting(before).isEmpty { scheduleWatchdog() }
+            // A walk cannot say which files landed, only what is local now.
+            if watchdogEnabled, !snapshot.entries.isEmpty { scheduleWatchdog() }
             return SweepOutcome(trigger: trigger, stats: currentStats())
         }
 

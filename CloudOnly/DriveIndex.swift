@@ -45,9 +45,12 @@ struct IndexSnapshot: Codable, Sendable {
 /// for the handful of files that are actually materialized - see the engine.
 enum DriveScanner {
     /// Walks with POSIX calls only. Never follows symlinks: iCloud's root can
-    /// contain known-folder links pointing back out to ~/Desktop.
+    /// contain known-folder links pointing back out to ~/Desktop. Never enters
+    /// a cloud-only folder: it holds nothing local, and `readdir` on it blocks
+    /// until fileproviderd has fetched its listing from iCloud.
     static func scan(
         root: String,
+        isCloudOnly: (String, stat) -> Bool = { _, info in info.st_flags & UInt32(SF_DATALESS) != 0 },
         shouldContinue: () -> Bool = { true },
         progress: (Int) -> Void = { _ in }
     ) -> [String: IndexEntry] {
@@ -69,9 +72,8 @@ enum DriveScanner {
                 if name.isEmpty || name == "." || name == ".." { continue }
                 // Hidden entries and node_modules are skipped deliberately.
                 // Measured on this Mac: hidden materialized files are < 0.01%
-                // of footprint, while a cloud-only node_modules tree in iCloud
-                // Drive forces tens of thousands of synchronous FileProvider
-                // readdir RPCs and stalls the census for 15+ minutes.
+                // of footprint, and a node_modules tree is tens of thousands of
+                // tiny files that would each cost an eviction request.
                 if name.hasPrefix(".") || name == "node_modules" { continue }
 
                 let path = dir + "/" + name
@@ -80,7 +82,7 @@ enum DriveScanner {
 
                 switch info.st_mode & S_IFMT {
                 case S_IFDIR:
-                    stack.append(path)
+                    if !isCloudOnly(path, info) { stack.append(path) }
                 case S_IFREG:
                     seen += 1
                     if seen % 5_000 == 0 { progress(seen) }

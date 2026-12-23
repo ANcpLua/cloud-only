@@ -1,3 +1,4 @@
+import CoreServices
 import Foundation
 import Testing
 @testable import CloudOnly
@@ -546,6 +547,56 @@ struct EngineTests {
         let entries = DriveScanner.scan(root: root.path)
         #expect(entries[nmFile.path] == nil)
         #expect(entries.count == 2)
+    }
+
+    @Test("DriveScanner never enters a cloud-only folder, whose readdir would block on iCloud")
+    func scannerSkipsCloudOnlyFolders() throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Folder").path
+
+        let entries = DriveScanner.scan(root: root.path, isCloudOnly: { path, _ in path == folder })
+        #expect(Set(entries.keys) == [root.appendingPathComponent("loose.bin").path])
+    }
+
+    @Test("With the watchdog on, copies left by the last run are removed without a new landing")
+    func warmStartRemovesLeftovers() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let recorder = Recorder()
+        let snapshot = IndexSnapshot(
+            volumeUUID: DriveScanner.volumeUUID(for: root.path),
+            lastEventID: UInt64(FSEventsGetCurrentEventId()),
+            entries: DriveScanner.scan(root: root.path))
+        let engine = CloudDriveEngine(
+            rootURL: root, cloud: recorder.cloud,
+            store: IndexStore(load: { snapshot }, save: { _ in }), watchdogDelay: 0.2)
+        engine.setWatchdog(true)
+        let timeout = Task { try await Task.sleep(for: .seconds(5)); engine.stop() }
+
+        for await event in engine.start() {
+            if case .sweepFinished(let outcome) = event, outcome.trigger == .watchdog { engine.stop() }
+        }
+        timeout.cancel()
+        #expect(recorder.evicted.contains(root.appendingPathComponent("loose.bin").path))
+    }
+
+    @Test("Files that keep landing cannot put the watchdog pass off beyond its maximum wait")
+    func watchdogRunsDuringSteadyLandings() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let recorder = Recorder()
+        // The delay alone would never elapse within this test.
+        let engine = CloudDriveEngine(rootURL: root, cloud: recorder.cloud, store: .none,
+                                      watchdogDelay: 60, watchdogMaxWait: 0.5)
+        engine.setWatchdog(true)
+        let timeout = Task { try await Task.sleep(for: .seconds(5)); engine.stop() }
+
+        for await event in engine.start() {
+            if case .sweepFinished(let outcome) = event, outcome.trigger == .watchdog { engine.stop() }
+        }
+        timeout.cancel()
+        #expect(recorder.evicted.contains(root.appendingPathComponent("loose.bin").path))
     }
 
     @Test("Queue and upload progress refreshes run independently without waiting for an in-flight sweep")
